@@ -8,6 +8,7 @@ import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -145,6 +146,16 @@ class SearchIndexDownloads(
     private val runLock = Mutex()
     private val cancelRequested = AtomicBoolean(false)
 
+    /** Gör att ett avbrott aldrig hamnar mellan att beställningen prövas och att hämtningen går att avbryta. */
+    private val cancelLock = Any()
+
+    /** Sant om det senaste försöket att hämta manifestet gjordes utan nät. */
+    @Volatile
+    private var manifestFailedOffline = false
+
+    @Volatile
+    private var manifestFailedAtNanos = 0L
+
     @Volatile
     private var activeJob: Deferred<*>? = null
 
@@ -168,6 +179,24 @@ class SearchIndexDownloads(
                 if (waiting) networkVerdicts.collect { verdict -> followNetwork(verdict) }
             }
         }
+        // Gick manifestet inte att hämta utan nät hämtas det en gång när nätet är tillbaka. Ett GitHub
+        // som inte svarar på ett fungerande nät frågas inte om och om igen.
+        scope.launch {
+            _state.map { it is IndexDownloadState.Unreachable }.distinctUntilChanged().collectLatest { unreachable ->
+                if (!unreachable) return@collectLatest
+                var offline = manifestFailedOffline
+                networkVerdicts.collectLatest { verdict ->
+                    if (verdict == NetworkVerdict.NO_NETWORK) {
+                        offline = true
+                    } else if (offline) {
+                        // Ett nät som just har anslutit behöver en stund innan det svarar.
+                        delay(NETWORK_SETTLE_MILLIS)
+                        offline = false
+                        checkManifest(force = true)
+                    }
+                }
+            }
+        }
     }
 
     private fun followNetwork(verdict: NetworkVerdict) {
@@ -185,11 +214,16 @@ class SearchIndexDownloads(
 
     private val pendingFile get() = File(downloader.directory, SearchIndexDownloader.PENDING_NAME)
 
-    /** Hämtar manifestet, om det inte redan är hämtat eller en hämtning pågår. [force] hämtar det igen. */
+    /**
+     * Hämtar manifestet, om det inte redan är hämtat eller en hämtning pågår. Ett misslyckat svar
+     * gäller i en minut. [force] hämtar det igen.
+     */
     fun checkManifest(force: Boolean = false) {
         val current = _state.value
         if (current.inProgress || current is IndexDownloadState.Checking || current is IndexDownloadState.Interrupted) return
-        if (!force && current !is IndexDownloadState.Idle && current !is IndexDownloadState.Done) return
+        val expired = current is IndexDownloadState.Unreachable &&
+            System.nanoTime() - manifestFailedAtNanos > UNREACHABLE_VALID_NANOS
+        if (!force && !expired && current !is IndexDownloadState.Idle && current !is IndexDownloadState.Done) return
         // Syns direkt, innan förfrågan har gått iväg.
         _state.value = IndexDownloadState.Checking
         scope.launch { fetchManifest() }
@@ -198,6 +232,10 @@ class SearchIndexDownloads(
     private suspend fun fetchManifest(): ManifestResult {
         _state.value = IndexDownloadState.Checking
         val result = downloader.fetchManifest()
+        if (result is ManifestResult.Unreachable) {
+            manifestFailedOffline = networkVerdict() == NetworkVerdict.NO_NETWORK
+            manifestFailedAtNanos = System.nanoTime()
+        }
         _state.value = when (result) {
             is ManifestResult.Ok -> IndexDownloadState.Available(result.manifest)
             is ManifestResult.Unsupported -> IndexDownloadState.Unsupported(result.message)
@@ -251,17 +289,19 @@ class SearchIndexDownloads(
 
     /** Avbryter hämtningen. Den påbörjade filen tas bort. Ett importerat sökindex rörs inte. */
     fun cancel() {
-        val job = activeJob
-        if (job != null) {
-            cancelRequested.set(true)
-            job.cancel()
-            return
+        synchronized(cancelLock) {
+            val job = activeJob
+            if (job != null) {
+                cancelRequested.set(true)
+                job.cancel()
+                return
+            }
+            val state = _state.value
+            if (!state.cancellable) return
+            val manifest = loadPending()
+            clearPending()
+            _state.value = manifest?.let { IndexDownloadState.Available(it) } ?: IndexDownloadState.Idle
         }
-        val state = _state.value
-        if (!state.cancellable) return
-        val manifest = loadPending()
-        clearPending()
-        _state.value = manifest?.let { IndexDownloadState.Available(it) } ?: IndexDownloadState.Idle
         log("Hämtningen avbröts av användaren")
     }
 
@@ -280,41 +320,54 @@ class SearchIndexDownloads(
         if (!runLock.tryLock()) return IndexRunOutcome.ALREADY_RUNNING
         var manifest: SearchIndexManifest? = null
         try {
-            manifest = loadPending() ?: return IndexRunOutcome.NOTHING
+            var ordered = loadPending() ?: return IndexRunOutcome.NOTHING
+            manifest = ordered
             while (true) {
                 currentCoroutineContext().ensureActive()
                 when (networkVerdict()) {
                     NetworkVerdict.ALLOWED -> Unit
                     NetworkVerdict.NO_NETWORK -> {
-                        _state.value = IndexDownloadState.WaitingForNetwork(manifest, progressOf(manifest))
+                        _state.value = IndexDownloadState.WaitingForNetwork(ordered, progressOf(ordered))
                         log("Sökindexet väntar på nät")
                         return IndexRunOutcome.WAITING_FOR_NETWORK
                     }
                     NetworkVerdict.WIFI_ONLY_ON_METERED -> {
-                        _state.value = IndexDownloadState.WaitingForWifi(manifest, progressOf(manifest))
+                        _state.value = IndexDownloadState.WaitingForWifi(ordered, progressOf(ordered))
                         log("Sökindexet väntar på wifi")
                         return IndexRunOutcome.WAITING_FOR_WIFI
                     }
                 }
                 // En läsning går före. Ingenting påbörjas medan den pågår.
                 transfers.awaitNoReading()
-                _state.value = IndexDownloadState.Downloading(manifest, progressOf(manifest) ?: DownloadProgress(0, manifest.size))
+                // Användaren kan ha avbrutit medan hämtningen väntade. Då finns ingen beställning kvar.
+                ordered = synchronized(cancelLock) {
+                    loadPending()?.also {
+                        _state.value = IndexDownloadState.Downloading(it, progressOf(it) ?: DownloadProgress(0, it.size))
+                    }
+                } ?: return IndexRunOutcome.CANCELLED
+                manifest = ordered
                 var paused = false
                 val result = try {
                     coroutineScope {
                         val download = async {
                             transfers.background {
                                 var lastReport = 0L
-                                downloader.download(manifest, onVerifying = { _state.value = IndexDownloadState.Verifying(manifest) }) { progress ->
+                                downloader.download(ordered, onVerifying = { _state.value = IndexDownloadState.Verifying(ordered) }) { progress ->
                                     val tick = System.nanoTime()
                                     if (progress.bytesDownloaded == progress.totalBytes || tick - lastReport >= PROGRESS_INTERVAL_NANOS) {
                                         lastReport = tick
-                                        _state.value = IndexDownloadState.Downloading(manifest, progress)
+                                        _state.value = IndexDownloadState.Downloading(ordered, progress)
                                     }
                                 }
                             }
                         }
-                        activeJob = download
+                        synchronized(cancelLock) {
+                            activeJob = download
+                            if (!hasPending()) {
+                                cancelRequested.set(true)
+                                download.cancel()
+                            }
+                        }
                         download.await().also { paused = it == null }
                     }
                 } catch (e: CancellationException) {
@@ -327,30 +380,30 @@ class SearchIndexDownloads(
 
                 if (cancelRequested.getAndSet(false)) {
                     clearPending()
-                    _state.value = IndexDownloadState.Available(manifest)
+                    _state.value = IndexDownloadState.Available(ordered)
                     log("Hämtningen avbröts av användaren")
                     return IndexRunOutcome.CANCELLED
                 }
                 if (paused || result == null) {
                     // Pausad för en läsning: fortsätter efteråt på den påbörjade filen.
-                    _state.value = IndexDownloadState.Queued(manifest, progressOf(manifest))
+                    _state.value = IndexDownloadState.Queued(ordered, progressOf(ordered))
                     log("Sökindexet pausat för en läsning, fortsätter efteråt")
                     continue
                 }
                 return when (result) {
-                    is IndexFileResult.Ready -> importDownloaded(manifest, result)
+                    is IndexFileResult.Ready -> importDownloaded(ordered, result)
                     is IndexFileResult.NetworkError -> {
-                        _state.value = IndexDownloadState.Interrupted(manifest, progressOf(manifest))
+                        _state.value = IndexDownloadState.Interrupted(ordered, progressOf(ordered))
                         log("Sökindexet: nätet försvann (${result.message}), fortsätter vid nästa försök")
                         IndexRunOutcome.NETWORK_LOST
                     }
                     is IndexFileResult.InsufficientSpace -> {
                         clearPending()
-                        fail(spaceMessage(result.requiredBytes, result.availableBytes), manifest)
+                        fail(spaceMessage(result.requiredBytes, result.availableBytes), ordered)
                     }
                     is IndexFileResult.Failed -> {
                         clearPending()
-                        fail(result.message, manifest)
+                        fail(result.message, ordered)
                     }
                 }
             }
@@ -437,6 +490,8 @@ class SearchIndexDownloads(
 
     companion object {
         private const val PROGRESS_INTERVAL_NANOS = 200_000_000L
+        private const val NETWORK_SETTLE_MILLIS = 1_000L
+        private const val UNREACHABLE_VALID_NANOS = 60_000_000_000L
 
         fun spaceMessage(required: Long, available: Long): String =
             "Det finns inte plats för sökindexet. Det behövs cirka ${(required + 999_999) / 1_000_000} MB ledigt, " +

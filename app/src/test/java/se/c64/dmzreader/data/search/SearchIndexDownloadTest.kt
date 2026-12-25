@@ -1,11 +1,13 @@
 package se.c64.dmzreader.data.search
 
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.cancelAndJoin
@@ -630,5 +632,62 @@ class SearchIndexDownloadTest {
         assertFalse(downloads.hasPending())
         assertEquals(emptyList<String>(), downloadDirectory.list()!!.toList())
         assertNull(manager.index.value)
+    }
+
+    @Test
+    fun `cancel while waiting for a reading fetches and imports nothing`() = runBlocking {
+        val transfers = TransferCoordinator()
+        val downloads = downloads(transfers)
+        downloads.order()
+        val readingDone = CompletableDeferred<Unit>()
+        val reading = launch(Dispatchers.IO) { transfers.reading { readingDone.await() } }
+        withTimeout(10_000) { while (!transfers.readingActive) delay(10) }
+        val run = async(Dispatchers.IO) { downloads.runPending() }
+        delay(300)
+        downloads.cancel()
+        assertFalse(downloads.hasPending())
+        readingDone.complete(Unit)
+        reading.join()
+
+        assertEquals(IndexRunOutcome.CANCELLED, withTimeout(20_000) { run.await() })
+        assertTrue("${downloads.state.value}", downloads.state.value is IndexDownloadState.Available)
+        assertEquals(emptyList<String>(), github.filePaths)
+        assertNull(manager.index.value)
+    }
+
+    // --- Manifestet när nätet kommer tillbaka ---
+
+    private val manifestRequests get() = github.requests.count { it.requestUrl!!.encodedPath.endsWith("search-index.json") }
+
+    @Test
+    fun `the manifest is asked for again when the network returns`() = runBlocking {
+        github.manifest = null
+        val verdicts = MutableStateFlow(NetworkVerdict.NO_NETWORK)
+        val downloads = downloads(verdicts = verdicts)
+        downloads.checkManifest()
+        downloads.awaitState(IndexDownloadState.Unreachable::class)
+        github.manifest = manifestJson()
+        // Wifi-regeln gäller bara den stora filen. Manifestet är några hundra byte.
+        verdicts.value = NetworkVerdict.WIFI_ONLY_ON_METERED
+        downloads.awaitState(IndexDownloadState.Available::class)
+        assertEquals(2, manifestRequests)
+    }
+
+    @Test
+    fun `an unreachable manifest on a working network is not polled`() = runBlocking {
+        github.manifest = null
+        val verdicts = MutableStateFlow(NetworkVerdict.ALLOWED)
+        val downloads = downloads(verdicts = verdicts)
+        downloads.checkManifest()
+        downloads.awaitState(IndexDownloadState.Unreachable::class)
+        verdicts.value = NetworkVerdict.WIFI_ONLY_ON_METERED
+        delay(300)
+        verdicts.value = NetworkVerdict.ALLOWED
+        delay(2_000)
+        assertEquals(1, manifestRequests)
+        // Att kortet visas igen direkt frågar inte heller om.
+        downloads.checkManifest()
+        delay(300)
+        assertEquals(1, manifestRequests)
     }
 }
