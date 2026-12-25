@@ -7,17 +7,16 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
-import kotlinx.coroutines.flow.onStart
-import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 
 /** Android 8–13: bara i förgrunden och på ett nät som inställningen tillåter. */
 class InAppDownloadScheduler(
     scope: CoroutineScope,
     networkAllowed: Flow<Boolean>,
-    private val runQueue: suspend () -> Unit,
-    private val afterQueue: suspend () -> Unit = {},
+    /** En körning av nedladdningarna. Sant om något står kvar efter ett nätfel och ska försökas igen. */
+    private val run: suspend () -> Boolean,
 ) : DownloadScheduler {
     override val runsInBackground = false
     private val foreground = MutableStateFlow(false)
@@ -30,10 +29,18 @@ class InAppDownloadScheduler(
                 (visible && allowed) to version
             }.distinctUntilChanged().collectLatest { (allowed, _) ->
                 // collectLatest inväntar avbrottets städning innan nästa körning startar.
-                if (allowed) {
-                    requests.receiveAsFlow().onStart { emit(Unit) }.collect {
-                        runQueue()
-                        afterQueue()
+                if (!allowed) return@collectLatest
+                var failures = 0
+                while (true) {
+                    if (run()) {
+                        // Arkivet svarar inte, fast nätet är anslutet. Försök igen efter en allt längre
+                        // paus, eller direkt när användaren ber om en ny nedladdning.
+                        val pause = RETRY_PAUSES_MILLIS[failures.coerceAtMost(RETRY_PAUSES_MILLIS.lastIndex)]
+                        failures++
+                        withTimeoutOrNull(pause) { requests.receive() }
+                    } else {
+                        failures = 0
+                        requests.receive()
                     }
                 }
             }
@@ -46,5 +53,9 @@ class InAppDownloadScheduler(
 
     override fun start(restart: Boolean) {
         if (restart) generation.update { it + 1 } else requests.trySend(Unit)
+    }
+
+    private companion object {
+        val RETRY_PAUSES_MILLIS = longArrayOf(30_000, 60_000, 120_000, 300_000)
     }
 }

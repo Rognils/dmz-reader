@@ -3,6 +3,7 @@ package se.c64.dmzreader.offline
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
@@ -16,18 +17,15 @@ class InAppDownloadSchedulerTest {
     fun `wifi rule gates both queues and resumes when the network becomes allowed`() = runTest {
         val network = MutableStateFlow(false)
         var pdfRuns = 0
-        var indexRuns = 0
-        val scheduler = InAppDownloadScheduler(backgroundScope, network, { pdfRuns++ }, { indexRuns++ })
+        val scheduler = InAppDownloadScheduler(backgroundScope, network) { pdfRuns++; false }
         scheduler.setForeground(true)
         scheduler.start()
         runCurrent()
         assertEquals(0, pdfRuns)
-        assertEquals(0, indexRuns)
 
         network.value = true
         runCurrent()
         assertTrue(pdfRuns > 0)
-        assertEquals(pdfRuns, indexRuns)
     }
 
     @Test
@@ -35,12 +33,12 @@ class InAppDownloadSchedulerTest {
         var active = 0
         var maximum = 0
         var starts = 0
-        val scheduler = InAppDownloadScheduler(backgroundScope, MutableStateFlow(true), {
+        val scheduler = InAppDownloadScheduler(backgroundScope, MutableStateFlow(true)) {
             starts++
             active++
             maximum = maxOf(maximum, active)
             try { awaitCancellation() } finally { active-- }
-        })
+        }
         scheduler.start()
         runCurrent()
         assertEquals(0, starts)
@@ -64,10 +62,10 @@ class InAppDownloadSchedulerTest {
         val network = MutableStateFlow(true)
         var starts = 0
         var stops = 0
-        val scheduler = InAppDownloadScheduler(backgroundScope, network, {
+        val scheduler = InAppDownloadScheduler(backgroundScope, network) {
             starts++
             try { awaitCancellation() } finally { stops++ }
-        })
+        }
         scheduler.setForeground(true)
         runCurrent()
         assertEquals(1, starts)
@@ -81,6 +79,41 @@ class InAppDownloadSchedulerTest {
         runCurrent()
         assertEquals(2, stops)
         assertEquals(3, starts)
+    }
+
+    @Test
+    fun `an archive that does not answer is tried again with longer and longer pauses`() = runTest {
+        val attempts = ArrayList<Long>()
+        var answers = false
+        val scheduler = InAppDownloadScheduler(backgroundScope, MutableStateFlow(true)) {
+            attempts += testScheduler.currentTime / 1_000
+            !answers
+        }
+        scheduler.setForeground(true)
+        advanceTimeBy(1_000_000)
+        assertEquals(listOf<Long>(0, 30, 90, 210, 510, 810), attempts)
+
+        // Arkivet svarar igen: kön blir klar, och sedan frågas ingenting mer.
+        answers = true
+        advanceTimeBy(300_000)
+        assertEquals(7, attempts.size)
+        advanceTimeBy(10_000_000)
+        assertEquals(7, attempts.size)
+    }
+
+    @Test
+    fun `a new download does not wait for the pause, and leaving the app stops the attempts`() = runTest {
+        var attempts = 0
+        val scheduler = InAppDownloadScheduler(backgroundScope, MutableStateFlow(true)) { attempts++; true }
+        scheduler.setForeground(true)
+        runCurrent()
+        assertEquals(1, attempts)
+        scheduler.start()
+        runCurrent()
+        assertEquals(2, attempts)
+        scheduler.setForeground(false)
+        advanceTimeBy(10_000_000)
+        assertEquals(2, attempts)
     }
 
     @Test

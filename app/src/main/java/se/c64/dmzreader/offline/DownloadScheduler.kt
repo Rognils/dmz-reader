@@ -49,9 +49,10 @@ class UidtDownloadScheduler(
     override fun start(restart: Boolean) {
         scope.launch {
             val scheduler = context.getSystemService(JobScheduler::class.java)
-            // Ett väntande eller pågående jobb betar redan av kön. Att schemalägga
-            // om det hade avbrutit den pågående nedladdningen i onödan.
-            if (!restart && scheduler.getPendingJob(JOB_ID) != null) return@launch
+            // Ett pågående jobb betar redan av kön. Att schemalägga om det hade avbrutit den
+            // pågående nedladdningen i onödan. Ett jobb som bara väntar ersätts: efter ett nätfel
+            // kan systemet vänta i timmar till nästa försök, och ett nytt nummer ska börja nu.
+            if (!restart && DownloadJobService.isRunning && scheduler.getPendingJob(JOB_ID) != null) return@launch
             val wifiOnly = preferences.wifiOnly()
             val bytes = offline.estimatedQueueBytes() + indexBytes()
             val job = JobInfo.Builder(JOB_ID, ComponentName(context, DownloadJobService::class.java))
