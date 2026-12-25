@@ -58,6 +58,7 @@ import se.c64.dmzreader.offline.InAppDownloadScheduler
 import se.c64.dmzreader.offline.UidtDownloadScheduler
 import se.c64.dmzreader.offline.observeDownloadNetwork
 import se.c64.dmzreader.offline.NetworkVerdict
+import se.c64.dmzreader.offline.runTransfers
 import kotlinx.coroutines.flow.map
 
 /** Läget för inläsningen av det inventory som följer med appen. */
@@ -155,11 +156,12 @@ class AppContainer(private val context: Context) {
         if (Build.VERSION.SDK_INT >= 34) {
             UidtDownloadScheduler(context, downloadPreferences, offlineRepository, scope, indexBytes = { searchIndexDownloads.pendingBytes() })
         } else {
-            InAppDownloadScheduler(
-                scope, downloadNetworkAllowed,
-                runQueue = { offlineRepository.runQueue() },
-                afterQueue = { searchIndexDownloads.runPending() },
-            )
+            InAppDownloadScheduler(scope, downloadNetworkAllowed) {
+                runTransfers(
+                    offlineRepository::runQueue, offlineRepository::queuedCount,
+                    searchIndexDownloads::runPending, searchIndexDownloads::hasPending,
+                ).retry
+            }
         }
     }
 

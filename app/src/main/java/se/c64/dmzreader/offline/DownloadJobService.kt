@@ -21,8 +21,6 @@ import kotlinx.coroutines.launch
 import se.c64.dmzreader.DmzReaderApp
 import se.c64.dmzreader.MainActivity
 import se.c64.dmzreader.data.offline.ActiveDownload
-import se.c64.dmzreader.data.offline.QueueOutcome
-import se.c64.dmzreader.data.search.IndexRunOutcome
 import se.c64.dmzreader.data.search.SEARCH_INDEX_DOWNLOAD_ID
 import kotlinx.coroutines.flow.combine
 import se.c64.dmzreader.domain.downloadProgressText
@@ -51,7 +49,11 @@ class DownloadJobService : JobService() {
             JOB_END_NOTIFICATION_POLICY_REMOVE,
         )
         Log.i(LOG_TAG, "UIDT-jobbet startar")
+        val previous = latestRun
         running = scope.launch {
+            // Ett omstartat jobb kan börja innan det förra har släppt kön. Vänta in det, annars
+            // ser kön upptagen ut och det nya jobbet slutar utan att ha gjort något.
+            previous?.join()
             val notifier = launch {
                 combine(offline.active, index.active) { pdf, search -> pdf ?: search }.collect { active ->
                     if (active != null) {
@@ -67,25 +69,13 @@ class DownloadJobService : JobService() {
                     delay(NOTIFICATION_INTERVAL_MILLIS)
                 }
             }
-            var outcome: QueueOutcome
-            var indexOutcome: IndexRunOutcome
-            do {
-                outcome = offline.runQueue()
-                // Sökindexet hämtas när PDF-kön är tom, genom samma överföringskö.
-                indexOutcome = if (outcome == QueueOutcome.NETWORK_LOST) IndexRunOutcome.NOTHING else index.runPending()
-                // Ett nummer kan ha ställts i kön precis när den blev tom.
-                // Och sökindexet kan ha beställts precis när jobbet var på väg att sluta.
-            } while (outcome == QueueOutcome.EMPTY && offline.queuedCount() > 0 ||
-                indexOutcome == IndexRunOutcome.NOTHING && index.hasPending()
-            )
+            val result = runTransfers(offline::runQueue, offline::queuedCount, index::runPending, index::hasPending)
             notifier.cancel()
-            Log.i(LOG_TAG, "UIDT-jobbet klart: $outcome, sökindex: $indexOutcome")
-            // Försvann nätet utan att systemet stoppade jobbet ska det köras igen.
-            val again = outcome == QueueOutcome.NETWORK_LOST || index.hasPending() &&
-                (indexOutcome == IndexRunOutcome.NETWORK_LOST || indexOutcome == IndexRunOutcome.WAITING_FOR_WIFI ||
-                    indexOutcome == IndexRunOutcome.WAITING_FOR_NETWORK)
-            jobFinished(params, again)
+            Log.i(LOG_TAG, "UIDT-jobbet klart: ${result.queue}, sökindex: ${result.index}, igen: ${result.retry}")
+            // Försvann nätet utan att systemet stoppade jobbet ska det köras igen. Systemet väntar allt längre mellan försöken.
+            jobFinished(params, result.retry)
         }
+        latestRun = running
         return true
     }
 
@@ -110,6 +100,13 @@ class DownloadJobService : JobService() {
     companion object {
         const val NOTIFICATION_ID = 5001
         private const val NOTIFICATION_INTERVAL_MILLIS = 700L
+
+        /** Den senaste körningen, även om den tillhör en tidigare instans av tjänsten. Skrivs på huvudtråden. */
+        @Volatile
+        private var latestRun: Job? = null
+
+        /** Sant medan ett jobb betar av kön, till skillnad från ett som väntar på nät eller på systemets nästa försök. */
+        val isRunning: Boolean get() = latestRun?.isActive == true
     }
 }
 

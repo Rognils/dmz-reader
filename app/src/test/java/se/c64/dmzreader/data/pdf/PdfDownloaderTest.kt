@@ -343,14 +343,99 @@ class PdfDownloaderTest {
     }
 
     @Test
-    fun `a part file longer than the server file is discarded`() {
+    fun `a part file longer than the server file is discarded and the download starts over`() {
         leavePart(150_000)
-        server.enqueue(MockResponse().setResponseCode(416))
-        assertEquals(DownloadResult.HttpError(416), download())
-        assertFalse(cache.partFile(issueId).exists())
-
+        server.enqueue(MockResponse().setResponseCode(416).setHeader("Content-Range", "bytes */120000"))
         server.enqueue(fullResponse())
-        assertTrue(download() is DownloadResult.Success)
+
+        val result = download() as DownloadResult.Success
+
+        assertFalse(result.resumed)
+        assertArrayEquals(content, cache.file(issueId).readBytes())
+        assertEquals("bytes=150000-", server.takeRequest().getHeader("Range"))
+        assertNull(server.takeRequest().getHeader("Range"))
+    }
+
+    @Test
+    fun `a complete part file is put in place without fetching anything`() {
+        // Appen stoppades mellan den sista byten och namnbytet. Servern har inget mer att skicka.
+        leavePart(content.size)
+        server.enqueue(MockResponse().setResponseCode(416).setHeader("ETag", etag).setHeader("Content-Range", "bytes */${content.size}"))
+
+        val result = download() as DownloadResult.Success
+
+        assertEquals(content.size.toLong(), result.size)
+        assertEquals(etag, result.etag)
+        assertArrayEquals(content, cache.file(issueId).readBytes())
+        assertFalse(cache.partFile(issueId).exists())
+        assertFalse(cache.validatorFile(issueId).exists())
+        assertEquals(1, server.requestCount)
+    }
+
+    @Test
+    fun `a complete part of another version of the file starts over`() {
+        leavePart(content.size, validator = "\"en-annan-version\"")
+        server.enqueue(MockResponse().setResponseCode(416).setHeader("ETag", etag).setHeader("Content-Range", "bytes */${content.size}"))
+        server.enqueue(fullResponse())
+
+        val result = download() as DownloadResult.Success
+
+        assertFalse(result.resumed)
+        assertArrayEquals(content, cache.file(issueId).readBytes())
+        assertEquals(2, server.requestCount)
+    }
+
+    @Test
+    fun `a server that keeps answering 416 gives an error and no loop`() {
+        leavePart(150_000)
+        repeat(5) { server.enqueue(MockResponse().setResponseCode(416)) }
+        assertEquals(DownloadResult.HttpError(416), download())
+        assertEquals(2, server.requestCount)
+        assertFalse(cache.partFile(issueId).exists())
+    }
+
+    /** Svarar som arkivservern med långa filer: varje överföring bryts efter [bytes] byte, oavsett Range. */
+    private fun breakAfter(bytes: Int, supportsRange: Boolean = true) {
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                val from = if (supportsRange) request.getHeader("Range")?.removePrefix("bytes=")?.removeSuffix("-")?.toInt() ?: 0 else 0
+                val sent = content.copyOfRange(from, minOf(from + bytes, content.size))
+                val response = MockResponse().setHeader("ETag", etag).setBody(Buffer().write(sent))
+                    // Längden gäller hela resten. Kommer inte allt är överföringen bruten.
+                    .setHeader("Content-Length", content.size - from)
+                if (from > 0) response.setResponseCode(206).setHeader("Content-Range", "bytes $from-${content.size - 1}/${content.size}")
+                if (from + sent.size < content.size) response.socketPolicy = SocketPolicy.DISCONNECT_AT_END
+                return response
+            }
+        }
+    }
+
+    private fun resuming(minimumGain: Long) =
+        PdfDownloader(PdfDownloader.createHttpClient(), cache, minimumGainBytes = minimumGain, resumePauseMillis = 10)
+
+    @Test
+    fun `a server that breaks long transfers is resumed until the file is complete`() = runBlocking {
+        breakAfter(70_000)
+        val result = resuming(minimumGain = 50_000).download(issueId, url(), content.size.toLong()) as DownloadResult.Success
+        assertTrue(result.resumed)
+        assertArrayEquals(content, cache.file(issueId).readBytes())
+        val ranges = List(server.requestCount) { server.takeRequest().getHeader("Range") }
+        assertEquals(listOf(null, "bytes=70000-", "bytes=140000-"), ranges)
+    }
+
+    @Test
+    fun `a transfer that breaks without real progress is not repeated`() = runBlocking {
+        breakAfter(1_000)
+        assertTrue(resuming(minimumGain = 50_000).download(issueId, url()) is DownloadResult.NetworkError)
+        assertEquals(1, server.requestCount)
+        assertEquals(1_000L, cache.partFile(issueId).length())
+    }
+
+    @Test
+    fun `a server that always starts over is not asked forever`() = runBlocking {
+        breakAfter(70_000, supportsRange = false)
+        assertTrue(resuming(minimumGain = 50_000).download(issueId, url()) is DownloadResult.NetworkError)
+        assertEquals(2, server.requestCount)
     }
 
     @Test
