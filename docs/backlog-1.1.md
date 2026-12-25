@@ -2,16 +2,19 @@
 
 Idéer som dök upp under arbetet med 1.0 men som inte hör hemma där. Det här är en lista, inte en plan: ingenting är beslutat, prioriterat eller påbörjat. Varje punkt som tas upp ska först bli ett beslut enligt planens arbetssätt.
 
-Uppdaterad 2026-10-31, efter publiceringen av 1.0.0 ([release-1.0.0.md](reports/release-1.0.0.md)). Listan är sorterad i tre grupper: användarnytta, underhåll och större framtida områden.
+Uppdaterad 2026-12-25, efter genomgången inför 1.0.1 ([1.0.1.md](reports/1.0.1.md)). Listan är sorterad i tre grupper: användarnytta, underhåll och större framtida områden.
 
 ## Användarnytta
 
 ### Sökindexet
 
-- **Fråga efter manifestet igen när nätet kommer tillbaka.** På releasedagen visade release-appen "Anslut till internet för att hämta det …" med wifi anslutet, tills den startades om. Processen hade sparat ett misslyckat svar från innan repot var publikt. Den som har appen öppen när nätet kommer tillbaka måste i dag trycka **Försök igen**.
 - **Pausbeskedet anger skälet.** "Hämtningen av sökindexet avbröts. Den fortsätter där den slutade." står i dag oavsett varför hämtningen stoppades. Beskedet borde säga om det var nätet som försvann, wifi-regeln eller att appen gick till bakgrunden.
 - **Notis om ett nyare sökindex.** Hämtningen från GitHub-releasen finns sedan 1.0.0-rc4 (`docs/reports/rc4.md`). Det som återstår ur specifikationen är en notis i Inställningar när releasen har ett nyare index än det importerade, aldrig en automatisk hämtning. Kräver att appen minns manifestet för det importerade indexet.
 - **Besked när sökindexet är äldre än arkivindexet**, med en förklaring av hur man hämtar ett nytt.
+
+### Appen
+
+- **Besked om en ny version.** Appen säger inte att det finns en nyare version, så den som har 1.0.0 får inte veta att 1.0.1 finns. Ett förslag: en rad under Inställningar som jämför med den senaste releasen på GitHub, bara när sidan öppnas. Kräver ett beslut, eftersom det är en ny förfrågan till GitHub.
 
 ### Sökningen
 
@@ -19,7 +22,6 @@ Uppdaterad 2026-10-31, efter publiceringen av 1.0.0 ([release-1.0.0.md](reports/
 
 ### Läsning och nedladdning
 
-- **Läs fortsätter själv när servern bryter.** Arkivservern bryter överföringar vid cirka 200 MB. Nedladdningskön fortsätter av sig själv, men Läs visar ett fel och kräver "Försök igen". Berör 1995 nr 15 och några till.
 - **Besked när kön väntar på arkivet.** Är arkivet nere står ett köat nummer som "Köad" utan förklaring, och systemet försöker igen i tysthet. Efter några misslyckade försök borde nummervyn säga att arkivet inte går att nå just nu och att nedladdningen fortsätter av sig själv.
 - **Snabbare första zoom efter stillhet.** Efter tre sekunder utan rendering släpps den visade sidans avkodade bilder, och nästa zoom tar cirka två sekunder på de tyngsta sidorna. Tiden skulle kunna anpassas efter hur mycket minne telefonen har.
 
@@ -53,7 +55,7 @@ Uppdaterad 2026-10-31, efter publiceringen av 1.0.0 ([release-1.0.0.md](reports/
 - **Compose-testregeln v2.** Testerna använder den äldre, föråldrade testregeln. Den nyare (`androidx.compose.ui.test.junit4.v2`) är också värd att pröva mot det enda kvarvarande ostadiga testet: ett ritningsfel i bokmärkestestet ("multithreaded access to SnapshotStateObserver"), som har inträffat en gång. Fyra andra orsaker är belagda och rättade (`docs/reports/gates.md`).
 - **Stora UI- och ViewModel-filer.** Ingen bred uppdelning gjordes inom buggrättningarna före 1.0.
 - **Lint-varningarna,** 21 stycken vid releasen. Versionsförslagen, bland annat Kotlin-pluginen 2.4.21, är inte kontrollerade mot nätet. Dessutom `UsableSpace` och KTX-förslag. Två varningar om trust manager gäller Apache Commons Net, inte appens HTTPS-klient.
-- **Prov på fler Android-versioner.** Android 9 och 13 är prövade på emulatorer för rc5, och Android 16 på telefonen. Android 8 och 10–12 är oprövade, liksom 14 och 15. En emulatorkörning av sviten per version vore ett mål.
+- **Prov på fler Android-versioner.** Android 9 och 13 är prövade på emulatorer för rc5, och Android 16 på telefonen. Android 15 kördes på emulator för 1.0.1. Android 8, 10–12 och 14 är oprövade. En emulatorkörning av sviten per version vore ett mål.
 - **Fingeravtryck av användarens data i release-bygget.** Ett release-bygge går inte att läsa med `run-as`, så testerna kan bara visa att appen inte har startats eller bytts ut. Ett alternativ vore en kontrollsumma som appen själv visar under Diagnostik.
 - **Nyp-zoom i prov av release-varianten.** Går inte att göra med adb. Kräver ett instrumenterat test mot rc-varianten.
 - **Uppdatera `gh` i utvecklingsmiljön** till en version som har `--accept-visibility-change-consequences`. 2.45.0 saknar flaggan, och repot gjordes publikt med `gh api` i stället. Rör bara utvecklarmiljön, inte appen.
@@ -83,6 +85,8 @@ Avsnitt 6 i [Codex granskning](reports/codex-granskning-2026-10-30.md), jämför
 
 Borttaget ur den tidigare listan, eftersom det är gjort:
 
+- **Fråga efter manifestet igen när nätet kommer tillbaka.** Finns i 1.0.1.
+- **Läs fortsätter själv när servern bryter.** Finns i 1.0.1.
 - **Länk till källkoden på Om-sidan.** Finns i 1.0.
 - **Påhittad text i testdatabaserna.** Genomförd i rc3.
 - **Tester som beror på nätet.** Sviten når inte längre arkivet eller GitHub. Proven mot riktig server körs bara på begäran.
