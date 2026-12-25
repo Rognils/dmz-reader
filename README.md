@@ -15,7 +15,7 @@ DMZ Reader är en gratis Android-app för att läsa Datormagazin och HighScore f
   </tr>
 </table>
 
-**[Ladda ned senaste versionen](https://github.com/Rognils/dmz-reader/releases/latest)**
+**[Ladda ned senaste versionen](https://github.com/Rognils/dmz-reader/releases/latest)** · [Versionslogg](CHANGELOG.md)
 
 Kräver Android 8.0 eller senare.
 
