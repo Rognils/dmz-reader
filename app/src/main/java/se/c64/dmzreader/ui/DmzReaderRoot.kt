@@ -374,6 +374,7 @@ fun DmzReaderRoot(container: AppContainer) {
                                 container.backupPreferences,
                                 readDocument = container::readDocument,
                                 writeDocument = container::writeDocument,
+                                hasPendingIndex = { container.searchIndexDownloads.hasPending() },
                             )
                         }
                     },

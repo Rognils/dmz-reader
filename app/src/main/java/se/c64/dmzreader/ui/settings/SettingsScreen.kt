@@ -150,6 +150,8 @@ class SettingsViewModel(
     private val backupPreferences: BackupPreferences,
     private val readDocument: (Uri) -> String,
     private val writeDocument: (Uri, String) -> Unit,
+    /** Sant om en hämtning av sökindexet är beställd. Den följer samma wifi-regel som kön. */
+    private val hasPendingIndex: () -> Boolean,
 ) : ViewModel() {
     private val sizes = MutableStateFlow(0L to 0L)
     private val hqCacheBytes = MutableStateFlow(0L)
@@ -282,7 +284,7 @@ class SettingsViewModel(
         viewModelScope.launch {
             downloadPreferences.setWifiOnly(value)
             // Ett väntande jobb startas om, så att det nya nätverkskravet gäller.
-            if (offlineRepository.hasQueued()) downloadScheduler.start(restart = true)
+            if (offlineRepository.hasQueued() || hasPendingIndex()) downloadScheduler.start(restart = true)
         }
     }
 
