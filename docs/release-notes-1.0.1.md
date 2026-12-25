@@ -1,4 +1,3 @@
-<!-- UTKAST. Fyll i APK:ns SHA-256 och commiten efter bygget från main, och ta bort den här raden. -->
 # DMZ Reader 1.0.1
 
 En uppdatering som gör nedladdningarna pålitligare och skonsammare mot arkivet. Alla som har 1.0.0 bör uppdatera.
@@ -12,6 +11,8 @@ En uppdatering som gör nedladdningarna pålitligare och skonsammare mot arkivet
 - **En färdighämtad fil går inte förlorad** om appen stängs i sista stund.
 - **Sökindexet:** Avbryt gäller alltid, hämtningen startar när du stänger av **Ladda ned endast via wifi**, och appen märker själv när nätet är tillbaka.
 
+Alla versioner finns i [versionsloggen](https://github.com/Rognils/dmz-reader/blob/main/CHANGELOG.md).
+
 ## Uppdatera
 
 Hämta `dmz-reader-1.0.1-release.apk` nedan, öppna filen på telefonen och välj **Installera**. Den installeras ovanpå den gamla versionen. Läsdata, bokmärken, nedladdade nummer och sökindex ligger kvar.
@@ -22,10 +23,10 @@ Appen kräver Android 8.0 eller senare och finns inte i Google Play. Första gå
 
 | | SHA-256 |
 |---|---|
-| `dmz-reader-1.0.1-release.apk` | FYLLS I |
+| `dmz-reader-1.0.1-release.apk` | `32813945cef0534772c93031f04f7f9d97b610de4a49b61effbdc7e3c3ce5c97` |
 | Signeringscertifikatet | `5a3679ecc4ccbf9b61247e3580b178028f03e6e47e6d6d7f325d2a295475f727` |
 
-APK:n är byggd från taggen `v1.0.1`, commit FYLLS I.
+APK:n är byggd från taggen `v1.0.1`, commit `8ad85f1541765bcfb5ad2f097aca70f25f628ee8`.
 
 ## Sökindex
 
