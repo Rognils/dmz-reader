@@ -1,6 +1,7 @@
 package se.c64.dmzreader.data.pdf
 
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
@@ -51,11 +52,16 @@ sealed interface DownloadResult {
  *   If-Range. Svarar servern 200 i stället för 206 har filen ändrats (eller så
  *   stöds inte Range), och då börjar nedladdningen om.
  * - Avbryts nedladdningen ligger .part-filen kvar för nästa försök.
+ * - Bryter servern en lång överföring fortsätter nedladdningen av sig själv, så länge
+ *   varje försök ger minst [minimumGainBytes] nya byte (ADR 0026). Arkivservern bryter vid
+ *   cirka 200 MB. Ett nät eller en server som är nere ger ett enda försök till, inte en loop.
  */
 class PdfDownloader(
     private val client: OkHttpClient,
     private val cache: PdfFiles,
     private val rename: (File, File) -> Boolean = File::renameTo,
+    private val minimumGainBytes: Long = MINIMUM_GAIN_BYTES,
+    private val resumePauseMillis: Long = RESUME_PAUSE_MILLIS,
     private val availableBytes: (File) -> Long = { it.usableSpace },
 ) {
     suspend fun download(
@@ -63,6 +69,24 @@ class PdfDownloader(
         url: String,
         expectedSize: Long? = null,
         onProgress: (DownloadProgress) -> Unit = {},
+    ): DownloadResult {
+        val part = cache.partFile(issueId)
+        while (true) {
+            val before = part.length()
+            val result = attempt(issueId, url, expectedSize, onProgress)
+            // Filen måste ha vuxit sedan förra försöket. Därför tar det alltid slut, även
+            // om servern börjar om från början varje gång.
+            if (result !is DownloadResult.NetworkError || part.length() - before < minimumGainBytes) return result
+            delay(resumePauseMillis)
+        }
+    }
+
+    /** En förfrågan, eller två om servern inte godtar den påbörjade filen. */
+    private suspend fun attempt(
+        issueId: String,
+        url: String,
+        expectedSize: Long?,
+        onProgress: (DownloadProgress) -> Unit,
     ): DownloadResult = withContext(Dispatchers.IO) {
         cache.directory.mkdirs()
         val target = cache.file(issueId)
@@ -89,8 +113,9 @@ class PdfDownloader(
         // Ett avbrott ska bryta även en läsning som står och väntar på nätet.
         val cancellation = watchCallCancellation(call)
 
+        var restart = false
         try {
-            call.execute().use { response ->
+            val result = call.execute().use { response ->
                 val total: Long
                 val resumed: Boolean
                 when (response.code) {
@@ -113,10 +138,26 @@ class PdfDownloader(
                     }
 
                     416 -> {
-                        // .part-filen är längre än filen på servern. Börja om nästa gång.
+                        // Det finns inget efter det vi har. Är .part-filen exakt så lång som filen
+                        // på servern är den komplett: appen stoppades före namnbytet.
+                        if (have > 0 && validator != null && isCompletePart(response, have, validator)) {
+                            return@withContext putInPlace(part, target, validatorFile) {
+                                DownloadResult.Success(
+                                    file = target,
+                                    size = have,
+                                    etag = response.header("ETag") ?: validator.takeIf(::isEtag),
+                                    lastModified = response.header("Last-Modified") ?: validator.takeUnless(::isEtag),
+                                    resumed = true,
+                                )
+                            }
+                        }
+                        // Annars hör .part-filen inte till filen på servern. Börja om från början. Utan
+                        // .part-fil skickas ingen Range, så det kan bara hända en gång.
                         part.delete()
                         validatorFile.delete()
-                        return@withContext DownloadResult.HttpError(416)
+                        if (have == 0L) return@withContext DownloadResult.HttpError(416)
+                        restart = true
+                        return@use DownloadResult.HttpError(416)
                     }
 
                     else -> return@withContext DownloadResult.HttpError(response.code)
@@ -137,20 +178,17 @@ class PdfDownloader(
                     return@withContext DownloadResult.LengthMismatch(total, written)
                 }
 
-                // rename ersätter en befintlig fil i ett steg. En äldre kopia finns därför
-                // kvar ända tills den nya, verifierade filen ligger på plats.
-                if (!rename(part, target)) {
-                    return@withContext DownloadResult.NetworkError("Filen kunde inte läggas på plats.")
+                putInPlace(part, target, validatorFile) {
+                    DownloadResult.Success(
+                        file = target,
+                        size = written,
+                        etag = response.header("ETag"),
+                        lastModified = response.header("Last-Modified"),
+                        resumed = resumed,
+                    )
                 }
-                validatorFile.delete()
-                DownloadResult.Success(
-                    file = target,
-                    size = written,
-                    etag = response.header("ETag"),
-                    lastModified = response.header("Last-Modified"),
-                    resumed = resumed,
-                )
             }
+            if (restart) attempt(issueId, url, expectedSize, onProgress) else result
         } catch (e: IOException) {
             // Ett avbrott visar sig som ett IO-fel från det avbrutna anropet.
             coroutineContext.ensureActive()
@@ -159,6 +197,23 @@ class PdfDownloader(
             cancellation.cancel()
         }
     }
+
+    /** rename ersätter en befintlig fil i ett steg. En äldre kopia finns därför kvar ända tills den nya ligger på plats. */
+    private fun putInPlace(part: File, target: File, validatorFile: File, success: () -> DownloadResult): DownloadResult {
+        if (!rename(part, target)) return DownloadResult.NetworkError("Filen kunde inte läggas på plats.")
+        validatorFile.delete()
+        return success()
+    }
+
+    /** Sant om 416-svaret säger att filen är precis så lång som .part-filen, och att det är samma fil. */
+    private fun isCompletePart(response: Response, have: Long, validator: String): Boolean {
+        val size = Regex("""bytes \*/(\d+)""").matchEntire(response.header("Content-Range")?.trim() ?: return false)
+            ?.groupValues?.get(1)?.toLongOrNull()
+        val current = listOfNotNull(response.header("ETag"), response.header("Last-Modified"))
+        return size == have && (current.isEmpty() || validator in current)
+    }
+
+    private fun isEtag(validator: String) = validator.startsWith("\"") || validator.startsWith("W/")
 
     private suspend fun copy(
         response: Response,
@@ -203,6 +258,10 @@ class PdfDownloader(
     companion object {
         private const val BUFFER_BYTES = 64 * 1024
         private const val REPORT_EVERY_BYTES = 64 * 1024L
+
+        /** Så mycket måste ett brutet försök ha gett för att nästa ska följa av sig självt. */
+        private const val MINIMUM_GAIN_BYTES = 10_000_000L
+        private const val RESUME_PAUSE_MILLIS = 2_000L
 
         /**
          * En egen klient för PDF:er, skild från bildladdarens. Ingen total
